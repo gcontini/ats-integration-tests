@@ -15,3 +15,4 @@ adapticv-ai-0.1.0-deepseek-flash,2026-10-19,quick,default,claude-sonnet-5-5,60.8
 1.0.2-4-experiences,2026-11-10,quick,default,claude-opus-5-5,61.1,16.7,88.6,49.8,1.4
 cv-4-5exp,2026-11-16,quick,default,claude-opus-5-5,62.3,14.0,89.8,49.4,0.9
 2.0.3-v2,2026-11-21,quick,default,claude-opus-5-5,60.7,18.0,76.0,47.2,1.0
+2.0.3-v2,2026-11-22,quick,default,claude-opus-5-5,59.8,16.6,78.6,47.2,1.4
