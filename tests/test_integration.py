@@ -88,8 +88,7 @@ class Running:
         self.work.mkdir(parents=True)
         settings = Settings(work_root=self.work)
         state = AppState(settings=settings,
-                         pipelines={"v1": Pipeline(llm=self.models, bundle=default_bundle(),
-                                                   budget_seconds=120.0)},
+                         pipelines={"v1": Pipeline(llm=self.models, bundle=default_bundle())},
                          job_slots=BoundedSemaphore(settings.max_concurrent_jobs))
         # The url names the pipeline, as a cv.toml section's does.
         url = f"http://{name}.invalid/v1"

@@ -6,6 +6,8 @@
 # --- CV quality runs --------------------------------------------------------
 # Generated CVs carry your contact details.
 /tests/cv_quality/runs/
+# The eval's server folder: the candidate's files and v2's store.
+/tests/cv_quality/server/
 
 # --- Python -----------------------------------------------------------------
 .venv/

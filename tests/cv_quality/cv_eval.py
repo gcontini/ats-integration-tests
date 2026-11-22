@@ -26,7 +26,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -37,6 +36,7 @@ import httpx
 from cv_client.api import HttpApi, CVError
 from cv_client.cvjob import session_id, write_cv
 from cv_client.servers import Server
+from cv_client.workspace import store_cache
 from dotenv import dotenv_values
 from openai import OpenAI
 
@@ -48,6 +48,9 @@ JDS = HERE / "jds"
 #: jds/*.txt never picks them up.
 STRIPPED = JDS / "stripped"
 RUNS = HERE / "runs"
+#: The client's server folder, one per candidate: kept between runs, so v2's profile
+#: store in its cache/ is built once. Delete cache/ after a profile or store change.
+SERVER = HERE / "server"
 RESULTS = HERE / "results.csv"
 REPO = HERE.parents[1]
 #: Where candidate_profile.json and candidate_data.json come from: the
@@ -62,9 +65,6 @@ QUICK = 10
 PARALLEL = 4
 #: The CVs that failed are written again once, at most this share of the set.
 RETRY_SHARE = 0.5
-#: Seconds to follow one CV: above the server's own 1200 s budget, so a job
-#: that runs out of time fails with the server's cause, not with ours.
-CV_TIMEOUT = 1500
 #: Seconds the local server may take to answer /healthz.
 SERVER_START = 120
 #: Weight of an ai_tells.md pattern, by the first letter of its id.
@@ -210,32 +210,35 @@ def local_server(log: Path):
             server.wait()
 
 
-def generate(set_name: str, temperature: float | None, candidate: Path) -> Path:
+def generate(set_name: str, temperature: float | None, candidate: Path, pipeline: str) -> Path:
     """One CV per job description of the set, written into a new run folder.
 
     A temperature goes to the cv and duties steps as their extra_body, which
     replaces every other setting models.toml gives those steps.
 
-    The client is handed a temporary server folder holding only the
-    candidate's two files: no prompt, template or image, so every prompt is
-    the server's own, from the submodule's resources/v1.
+    The client is handed a server folder holding only the candidate's two
+    files and the cache/ earlier runs left: no prompt, template or image, so
+    every prompt is the server's own, from the submodule's resources.
 
     The CVs that failed are written once more, at most RETRY_SHARE of the set;
     the line before the run folder says how many failed."""
-    jds = sorted(JDS.glob("*.txt"))[: QUICK if set_name == "quick" else None]
+    jds = sorted(JDS.glob("*.txt"))[: {"one": 1, "quick": QUICK}.get(set_name)]
     now = datetime.now()
     run = RUNS / f"{now:%Y-%m-%d_%H%M}-{set_name}"
     run.mkdir(parents=True)
-    with local_server(run / "server.log") as url, tempfile.TemporaryDirectory() as folder:
+    folder = SERVER / candidate.name
+    folder.mkdir(parents=True, exist_ok=True)
+    with local_server(run / "server.log") as root:
+        url = f"{root}/{pipeline}"
         for name in CANDIDATE_FILES:
             shutil.copy(candidate / name, Path(folder) / name)
         server = Server(
-            name="eval", folder=Path(folder), url=url, default=True, timeout=CV_TIMEOUT,
+            name="eval", folder=Path(folder), url=url, default=True,
             settings={} if temperature is None else {"extra_body": {
                 role: {"temperature": temperature} for role in ("cv", "duties")}})
-        health = httpx.get(url + "/healthz", timeout=60).json()["data"]
+        health = httpx.get(root + "/healthz", timeout=60).json()["data"]
         (run / "run.json").write_text(json.dumps({
-            "version": health["version"], "models": health["models"], "server": url,
+            "version": f"{health['version']}-{pipeline}", "models": health["models"], "server": url,
             "date": f"{now:%Y-%m-%d}", "set": set_name,
             "temperature": temperature,
             "candidate": str(candidate),
@@ -249,6 +252,8 @@ def generate(set_name: str, temperature: float | None, candidate: Path) -> Path:
             job, kept = {"job_description.txt": jd.read_text(encoding="utf-8").encode("utf-8")}, {}
 
             def store(item) -> None:
+                if item.location == "CACHE":
+                    store_cache(server, item)
                 if item.location == "CV" and (item.type == "cv" or item.name == "cv.json"):
                     kept[item.type] = item.content()
 
@@ -269,8 +274,11 @@ def generate(set_name: str, temperature: float | None, candidate: Path) -> Path:
             say(f"done (request {session_id(job['job_description.txt'])})")
             return True
 
+        # The first CV alone: v2 builds the profile store into the server
+        # folder's cache/, as the client does, and the others start from it.
+        todo = jds[1:] if one(jds[0]) else jds
         with ThreadPoolExecutor(PARALLEL) as pool:
-            failed = [jd for jd, ok in zip(jds, pool.map(one, jds)) if not ok]
+            failed = [jd for jd, ok in zip(todo, pool.map(one, todo)) if not ok]
             first = len(failed)
             retry, rest = failed[: int(len(jds) * RETRY_SHARE)], failed[int(len(jds) * RETRY_SHARE):]
             if retry:
@@ -322,18 +330,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     steps = parser.add_subparsers(dest="step", required=True)
     gen = steps.add_parser("generate", help="Write the CVs of a set into a new run folder.")
-    gen.add_argument("set", choices=("quick", "thorough"))
+    gen.add_argument("set", choices=("one", "quick", "thorough"))
     gen.add_argument("--temperature", type=float,
                      help="The cv and duties steps' temperature, as their whole extra_body. "
                           "Default: the server's settings.")
     gen.add_argument("--candidate", type=Path, default=CANDIDATE,
                      help="Folder with candidate_profile.json and candidate_data.json. "
                           "Default: ats-strike/examples/candidate.")
+    gen.add_argument("--pipeline", choices=("v1", "v2"), default="v1",
+                     help="The server pipeline that writes the CVs. Default: v1.")
     sc = steps.add_parser("score", help="Score a judged run and append its averages.")
     sc.add_argument("run", type=Path)
     args = parser.parse_args()
     if args.step == "generate":
-        generate(args.set, args.temperature, args.candidate.resolve())
+        generate(args.set, args.temperature, args.candidate.resolve(), args.pipeline)
     else:
         score(args.run)
 
