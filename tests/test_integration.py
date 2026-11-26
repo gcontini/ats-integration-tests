@@ -55,7 +55,7 @@ JD_TEXT = "We are hiring a Head of IT in Milan. Responsibilities and requirement
 
 ANALYSIS = {
     "match_percentage": 77, "match_rationale": "Good overlap.", "job_title": "Head of IT",
-    "work_location": "Milan, Italy", "work_mode": "hybrid", "expected_salary": None,
+    "work_location": "Milan, Italy", "work_mode": "hybrid", "jd_language": "eng", "expected_salary": None,
     "max_salary": -1, "hard_skills": ["AWS"],
     "soft_skills": ["Communication"], "company_name": "Acme Corp",
     "posting_url": None, "gaps": "No SAP.", "pers_preferences": "Hybrid is fine.",
@@ -192,7 +192,7 @@ def test_one_posting_one_analysis_two_pdfs_in_one_folder(run, servers):
     assert row["cv_path"].endswith(f"{STEM}.pdf")
 
     # Filed, so acknowledged: neither server keeps anything of it.
-    assert not any(servers["v11"].work.iterdir()) and not any(servers["v05"].work.iterdir())
+    assert not any((servers["v11"].work / "v1").iterdir()) and not any((servers["v05"].work / "v1").iterdir())
 
 
 @needs_latex
