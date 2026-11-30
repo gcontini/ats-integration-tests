@@ -76,6 +76,9 @@ jobs:
           # The analysis and letter roles call provider 3.
           MODEL_API_KEY3: ci
           MODEL_BASE_URL3: http://invalid/v1
+          # The v2 compile and headline roles call provider 4.
+          MODEL_API_KEY4: ci
+          MODEL_BASE_URL4: http://invalid/v1
           PORT: "8080"
           # The runner's /tmp is shared and holds unreadable directories;
           # the server should not have to scan it at all.
