@@ -94,7 +94,7 @@ jobs:
             '\begin{document}Hello from CI.\end{document}' > smoke.tex
           # A data folder holding one server folder, the default.
           mkdir -p smoke/local
-          printf '[servers.local]\nfolder = "local"\nurl = "http://localhost:8080"\n' > smoke/cv.toml
+          printf '[servers.local]\nfolder = "local"\nurl = "http://localhost:8080/v1"\n' > smoke/cv.toml
           # No model is reachable here, and render needs none: this is
           # multipart in, envelope out, pdflatex, base64 back, PDF on disk.
           ./dist/cv -v --data-dir smoke render smoke.tex
