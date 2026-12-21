@@ -29,13 +29,15 @@ from cv_client.api import CVError, HttpApi                 # noqa: E402
 from cv_client.config import Config                         # noqa: E402
 from cv_client.cvjob import session_id, write_cv            # noqa: E402
 from cv_client.servers import Server                        # noqa: E402
+from cv_client.stages.analyzed import AnalyzedStrategy     # noqa: E402
+from cv_client.stages.approved import ApprovedStrategy     # noqa: E402
 from cv_client.stages.calls import Calls                    # noqa: E402
-from cv_client.stages.generation import CvWriter, GenerationWorker  # noqa: E402
-from cv_client.stages.intake import Intake                  # noqa: E402
-from cv_client.stages.terminal import Console, TaggedLog    # noqa: E402
-from cv_client.stages.working import WorkingProcessor       # noqa: E402
+from cv_client.stages.generation import CvWriter            # noqa: E402
+from cv_client.stages.incoming import IncomingStrategy     # noqa: E402
+from cv_client.stages.jobfolder import APPROVED, write_approval  # noqa: E402
+from cv_client.stages.terminal import Console               # noqa: E402
+from cv_client.stages.watcher import entries                # noqa: E402
 from cv_client.tracking import build_tracker                # noqa: E402
-from cv_client.ui import Decision                           # noqa: E402
 from cv_client.workspace import Artifacts, Workspace        # noqa: E402
 from pipeline_v1 import Pipeline                            # noqa: E402
 from pipeline_v1.bundle import default_bundle               # noqa: E402
@@ -64,13 +66,6 @@ ANALYSIS = {
 }
 
 
-class Scripted:
-    """One decision, no terminal."""
-
-    def confirm(self, analysis):
-        return Decision(submit=True)
-
-
 def model_calls(llm: FakeLLM) -> int:
     return sum(len(role.calls) for role in llm.roles.values())
 
@@ -80,8 +75,7 @@ class Running:
 
     def __init__(self, name: str, root: Path, *, default: bool) -> None:
         self.models = FakeLLM()
-        # YES to the detection call; the analysis and the six steps of the CV follow.
-        self.models["detect"].replies = ["YES"]
+        # The analysis, then the six steps of the CV.
         self.models["analysis"].replies = [json.dumps(ANALYSIS)]
         script_cv(self.models)
         self.work = root / f"work-{name}"
@@ -115,9 +109,10 @@ def servers(tmp_path):
 
 
 class Submit:
-    """``cv submit --server_ver v11 --server_ver v05`` against the in-process
-    servers: one posting, analysed, approved, and its CVs written on this
-    thread, one server after the other."""
+    """``cv watch --server_ver v11 --server_ver v05`` against the in-process
+    servers, one state folder after the other on this thread: a posting
+    dropped into incoming/, analysed, approved as you would, and its CVs
+    written, one server after the other."""
 
     def __init__(self, servers: dict, root: Path) -> None:
         self.workspace = Workspace(root).ensure()
@@ -125,20 +120,29 @@ class Submit:
         self.config = Config(targets=(v11.server, v05.server), default=v11.server)
         self.console = Console()
         calls = {s.server.name: Calls(s.server, s.api) for s in servers.values()}
-        self.writer = CvWriter(calls, self.config)
-        self.working = WorkingProcessor(self.workspace, self.writer,
-                                        build_tracker(self.workspace.root, True), self.console)
-        self.intake = Intake(calls["v11"], self.working, Scripted(), self.console)
+        self.incoming = IncomingStrategy(self.workspace, calls["v11"], self.console)
+        self.analyzed = AnalyzedStrategy(self.workspace, self.console)
+        self.approved = ApprovedStrategy(self.workspace, CvWriter(calls, self.config),
+                                         build_tracker(self.workspace.root, True), self.console)
 
     def drain(self) -> Path:
-        """The posting's folder once it is filed: under CV/ or error/."""
-        for server in self.config.lanes():
-            GenerationWorker(self.working, self.writer, self.console, server).drain()
-        [filed] = [*self.workspace.cv.glob("*/*"), *self.workspace.error.glob("*/*")]
-        return filed
+        """Each state folder once, saying yes to whatever waits for you; the
+        posting once it is filed: under CV/ or error/."""
+        for entry in entries(self.workspace.incoming):
+            self.incoming.handle(entry)
+        for folder in entries(self.workspace.analyzed):
+            self.analyzed.handle(folder)            # a CHECK posting: PENDING
+            if folder.exists():
+                write_approval(folder, APPROVED)
+                self.analyzed.handle(folder)
+        for folder in entries(self.workspace.approved):
+            self.approved.handle(folder)
+        filed = [*self.workspace.cv.glob("*/*"), *self.workspace.error.glob("*/*")]
+        [posting] = [p for p in filed if p.suffix != ".log"]  # not the log beside a failed file
+        return posting
 
     def __call__(self, text: str) -> Path:
-        self.intake.take(text, "posting.txt")
+        (self.workspace.incoming / "posting.txt").write_text(text, encoding="utf-8")
         return self.drain()
 
 
@@ -199,11 +203,10 @@ def test_one_posting_one_analysis_two_pdfs_in_one_folder(run, servers):
 def test_a_folder_dropped_back_renders_with_no_model_call(run, servers, tmp_path):
     delivered = run(JD_TEXT)
     before = {name: model_calls(s.models) for name, s in servers.items()}
-    dropped = tmp_path / "in" / delivered.name
+    dropped = run.workspace.incoming / delivered.name
     shutil.move(str(delivered), str(dropped))
     (dropped / f"{STEM}.pdf").unlink()          # so the default's must come back
 
-    run.working.submit_folder(dropped, TaggedLog(run.console, dropped.name))
     again = run.drain()
 
     assert again.parent.parent == run.workspace.cv, (again / "log.log").read_text()
@@ -236,10 +239,11 @@ def test_a_posting_the_server_already_wrote_is_replayed_not_paid_for_twice(serve
 def test_a_server_error_reaches_the_client_as_a_typed_failure(run, servers, capsys):
     servers["v11"].models["analysis"].replies = ["not an analysis"]
 
-    run.intake.take(JD_TEXT, "posting.txt")
+    failed = run(JD_TEXT)
 
-    assert run.working.failures == 1
-    assert not any(run.workspace.working.iterdir()), "nothing is filed before the analysis"
+    assert failed.name == "posting.txt" and failed.parent.parent == run.workspace.error
+    assert run.incoming.failures == 1
+    assert not any(run.workspace.analyzed.iterdir()), "nothing is filed before the analysis"
     out = capsys.readouterr().out
     assert "model_output [jd.analysis]" in out
     assert "request id: " in out, "what the server's own log has it under"
