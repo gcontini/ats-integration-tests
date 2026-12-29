@@ -70,13 +70,12 @@ jobs:
         env:
           MODEL_API_KEY: ci
           MODEL_BASE_URL: http://invalid/v1
-          # The CV steps call provider 2, and every role is built at startup.
+          # The shipped roles call providers 2, 3 and 4, and every role is built
+          # at startup.
           MODEL_API_KEY2: ci
           MODEL_BASE_URL2: http://invalid/v1
-          # The analysis and letter roles call provider 3.
           MODEL_API_KEY3: ci
           MODEL_BASE_URL3: http://invalid/v1
-          # The v2 compile and headline roles call provider 4.
           MODEL_API_KEY4: ci
           MODEL_BASE_URL4: http://invalid/v1
           PORT: "8080"
@@ -94,7 +93,7 @@ jobs:
             '\begin{document}Hello from CI.\end{document}' > smoke.tex
           # A data folder holding one server folder, the default.
           mkdir -p smoke/local
-          printf '[servers.local]\nfolder = "local"\nurl = "http://localhost:8080/v3"\npipeline = "v1"\n' > smoke/cv.toml
+          printf '[servers.local]\nfolder = "local"\nurl = "http://localhost:8080/v3"\npipeline = "v2"\n' > smoke/cv.toml
           # No model is reachable here, and render needs none: this is
           # multipart in, envelope out, pdflatex, base64 back, PDF on disk.
           ./dist/cv -v --data-dir smoke render smoke.tex

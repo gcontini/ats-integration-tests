@@ -1,25 +1,22 @@
 ---
 name: cv-eval
-description: Evaluate ats-strike CV quality on the fixed test set. It generates the CVs (quick = 10, thorough = 50), has the cv-judge agent score each one for ATS appeal, AI-written style, readability and claims the candidate profile does not back, measures its embedding similarity to the job description, and appends the averages to tests/cv_quality/results.csv. Use after a serious prompt or architecture change, or when asked to evaluate, benchmark or score CV quality. Arguments - quick|thorough [temperature].
+description: Evaluate ats-strike CV quality on the fixed test set. It generates the CVs (quick = 10, thorough = 50), has the cv-judge agent score each one for ATS appeal, AI-written style, readability and claims the candidate profile does not back, measures its embedding similarity to the job description, and appends the averages to tests/cv_quality/results.csv. Use after a serious prompt or architecture change, or when asked to evaluate, benchmark or score CV quality. Arguments - quick|thorough.
 ---
 
 # Evaluate CV quality
 
-Arguments are the set, `quick` (default) or `thorough`, and an optional
-temperature for the `cv` and `duties` steps. It is sent in the request's
-`settings` as each step's whole `extra_body`, so the steps' other
-`models.toml` settings are dropped for the run. Run everything
+The argument is the set, `quick` (default) or `thorough`. Run everything
 from the repository root.
 
 1. **Generate.** Each CV takes minutes, so run this in the background and wait for it to exit:
 
    ```bash
-   uv run python tests/cv_quality/cv_eval.py generate <set> [--temperature T]
+   uv run python tests/cv_quality/cv_eval.py generate <set>
    ```
 
    - **Server:** it starts the `ats-strike` of the `ats-strike/` submodule on a free local port, uncommitted changes in that submodule included, and stops it at the end. To evaluate other server code, check it out in the submodule first. It needs `.env` with the model keys at this repository's root (the server finds it from the submodule) and `pdflatex` on the host. Its log is `<run>/server.log`.
    - **Candidate:** `candidate_profile.json` and `candidate_data.json` come from `ats-strike/examples/candidate/`, the fictional candidate in the server repository, so runs stay comparable. `--candidate <folder>` writes for someone else; the folder is recorded in `run.json`.
-   - **Prompts:** the client is handed a temporary server folder holding only the candidate's two files — no prompt, schema, template or image — so every one is the server's own, from the submodule's `ats-strike/resources/v1`. Nothing is read from `ats-strike-data/`.
+   - **Prompts:** the client is handed a server folder holding only the candidate's two files and the `cache/` earlier runs left — no prompt, template or image — so every one is the server's own, from the submodule's `ats-strike/resources/v2`. Nothing is read from `ats-strike-data/`.
    - **Run folder:** the last line printed is the run folder. A failed CV leaves a `<stem>.error.txt` there instead of a CV.
    - **Failures:** the CVs that failed are written once more, automatically, at most half the set. The line before the run folder says how many failed in the end. Score the CVs there are.
 

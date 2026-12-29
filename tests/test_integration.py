@@ -23,7 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 #: The server repository, a submodule: its pipeline test helpers and its
 #: fictional candidate are the ones the server's own tests use.
 SERVER_REPO = REPO_ROOT / "ats-strike"
-sys.path.insert(0, str(SERVER_REPO / "tests" / "pipeline_v1"))
+sys.path[:0] = [str(SERVER_REPO / "tests" / name) for name in ("common", "pipeline_v2")]
 
 from cv_client.api import CVError, HttpApi                 # noqa: E402
 from cv_client.config import Config                         # noqa: E402
@@ -39,14 +39,15 @@ from cv_client.stages.terminal import Console               # noqa: E402
 from cv_client.stages.watcher import entries                # noqa: E402
 from cv_client.tracking import build_tracker                # noqa: E402
 from cv_client.workspace import Artifacts, Workspace        # noqa: E402
-from pipeline_v1 import PipelineV1                          # noqa: E402
-from pipeline_v1.bundle import default_bundle               # noqa: E402
+from pipeline_v2 import PipelineV2                          # noqa: E402
 from shared import SharedService                            # noqa: E402
+from shared.service import MODEL_ROLES as SHARED_ROLES      # noqa: E402
 from cv_server.api.app import create_app                    # noqa: E402
 from cv_server.api.deps import AppState                     # noqa: E402
 from cv_server.api.settings import Settings                 # noqa: E402
 
-from pipeline_helpers import SAMPLE_BODY, FakeLLM, script_cv  # noqa: E402
+from pipeline_helpers import FakeLLM                      # noqa: E402
+from test_serving import fake                               # noqa: E402
 
 needs_latex = pytest.mark.skipif(shutil.which("pdflatex") is None, reason="pdflatex not installed")
 EXAMPLE = SERVER_REPO / "examples" / "candidate"
@@ -67,24 +68,23 @@ ANALYSIS = {
 }
 
 
-def model_calls(llm: FakeLLM) -> int:
-    return sum(len(role.calls) for role in llm.roles.values())
+def model_calls(server: "Running") -> int:
+    return sum(len(role.calls) for llm in (server.shared, server.models) for role in llm.roles.values())
 
 
 class Running:
     """One in-process server: its fake models, its sessions, its client."""
 
     def __init__(self, name: str, root: Path, *, default: bool) -> None:
-        self.models = FakeLLM()
-        # The analysis, then the six steps of the CV.
-        self.models["analysis"].replies = [json.dumps(ANALYSIS)]
-        script_cv(self.models)
+        self.shared = FakeLLM(roles=SHARED_ROLES)
+        self.shared["analysis"].replies = [json.dumps(ANALYSIS)]
+        self.models = fake()  # the pipeline's: the store, then the CV
         self.work = root / f"work-{name}"
         self.work.mkdir(parents=True)
         settings = Settings(work_root=self.work)
         state = AppState(settings=settings,
-                         pipelines={"v1": PipelineV1(llm=self.models, bundle=default_bundle())},
-                         shared=SharedService(llm=self.models),
+                         pipelines={"v2": PipelineV2(llm=self.models)},
+                         shared=SharedService(llm=self.shared),
                          job_slots=BoundedSemaphore(settings.max_concurrent_jobs))
         url = f"http://{name}.invalid/v3"
         self.http = TestClient(create_app(state=state), base_url=url)
@@ -92,7 +92,7 @@ class Running:
         folder.mkdir(parents=True)
         for filename in CANDIDATE_FILES:
             shutil.copy(EXAMPLE / filename, folder / filename)
-        self.server = Server(name=name, folder=folder, url=url, pipeline="v1", default=default)
+        self.server = Server(name=name, folder=folder, url=url, pipeline="v2", default=default)
         # TestClient runs the real app in-process and is an httpx.Client, so the
         # client's own request code is what makes the calls.
         self.api = HttpApi(url, client=self.http)
@@ -100,8 +100,8 @@ class Running:
 
 @pytest.fixture
 def servers(tmp_path):
-    """v11, the default, and v05, both up."""
-    running = {name: Running(name, tmp_path, default=name == "v11") for name in ("v11", "v05")}
+    """v2, the default, and other, both up."""
+    running = {name: Running(name, tmp_path, default=name == "v2") for name in ("v2", "other")}
     for server in running.values():
         server.http.__enter__()
     yield running
@@ -110,18 +110,18 @@ def servers(tmp_path):
 
 
 class Submit:
-    """``cv watch --server_ver v11 --server_ver v05`` against the in-process
+    """``cv watch --server_ver v2 --server_ver other`` against the in-process
     servers, one state folder after the other on this thread: a posting
     dropped into incoming/, analysed, approved as you would, and its CVs
     written, one server after the other."""
 
     def __init__(self, servers: dict, root: Path) -> None:
         self.workspace = Workspace(root).ensure()
-        v11, v05 = servers["v11"], servers["v05"]
-        self.config = Config(targets=(v11.server, v05.server), default=v11.server)
+        v2, other = servers["v2"], servers["other"]
+        self.config = Config(targets=(v2.server, other.server), default=v2.server)
         self.console = Console()
         calls = {s.server.name: Calls(s.server, s.api) for s in servers.values()}
-        self.incoming = IncomingStrategy(self.workspace, calls["v11"], self.console)
+        self.incoming = IncomingStrategy(self.workspace, calls["v2"], self.console)
         self.analyzed = AnalyzedStrategy(self.workspace, self.console)
         self.approved = ApprovedStrategy(self.workspace, CvWriter(calls, self.config),
                                          build_tracker(self.workspace.root, True), self.console)
@@ -165,45 +165,47 @@ def test_one_posting_one_analysis_two_pdfs_in_one_folder(run, servers):
 
     assert folder.parent.parent == run.workspace.cv, (folder / "log.log").read_text()
     assert folder.name == "Acme_Corp_Head_of_IT"
-    assert len(servers["v11"].models["analysis"].calls) == 1
-    assert not servers["v05"].models["analysis"].calls, "the default analyses, once"
-    assert not servers["v05"].models["detect"].calls
+    assert len(servers["v2"].shared["analysis"].calls) == 1
+    assert not servers["other"].shared["analysis"].calls, "the default analyses, once"
+    assert not servers["other"].shared["detect"].calls
 
-    assert sorted(p.name for p in folder.glob("*.pdf")) == [f"{STEM}.pdf", f"{STEM}_v05.pdf"]
+    assert sorted(p.name for p in folder.glob("*.pdf")) == [f"{STEM}.pdf", f"{STEM}_other.pdf"]
     for pdf in folder.glob("*.pdf"):
         assert pdf.read_bytes().startswith(b"%PDF")
-    for name in ("v11", "v05"):
+    for name in ("v2", "other"):
         own = folder / name
         assert r"\documentclass" in (own / "cv.tex").read_text()
         assert json.loads((own / "cv.json").read_text())["name"] == NAME
-        assert len(list((own / "steps").glob("*.json"))) == 9, "each step's result, kept"
+        steps = sorted(p.name for p in (own / "steps").iterdir())
+        assert steps == ["allocation.json", "plan.json", "varnish.json"], "each step's result, kept"
         assert (own / "candidate_signature.png").is_file()
-    stored = json.loads((folder / "v05" / "cv.json").read_text())
-    assert stored["job_title"] == SAMPLE_BODY["job_title"], "the model's, merged with yours"
+        cache = servers[name].server.folder / "cache"
+        assert {"items.json", "tree.json", "pool.json"} <= {p.name for p in cache.iterdir()}, "the store"
+    stored = json.loads((folder / "other" / "cv.json").read_text())
+    assert stored["job_title"] == "Cloud Engineer", "the model's, merged with yours"
 
     log = (folder / "log.log").read_text()
-    for step in ("jd_evaluation", "profile_scoring", "format_selection", "cv", "validation",
-                 "highlight"):
+    for step in ("Job reading", "Content choice", "Polish", "Highlight", "Page layout"):
         assert f"   {step}\n" in log, step
-    assert "  v11 " in log and "[jd.analysis]" in log, "the analysis' own lines"
-    for name in ("v11", "v05"):
-        assert f"  {name} " in log and "[cv.profile_scoring]" in log
+    assert "  v2 " in log and "[jd.analysis]" in log, "the analysis' own lines"
+    for name in ("v2", "other"):
+        assert f"  {name} " in log and "[Job reading]" in log
         assert any(line.startswith(f"  {name} ") and "Σ " in line and "model call(s)" in line
                    for line in log.splitlines()), f"{name}'s total"
     # The spreadsheet row names what wrote the PDF it points at: the default's.
     sheet = openpyxl.load_workbook(run.workspace.root / "applications.xlsx").active
     row = dict(zip([c.value for c in sheet[1]], [c.value for c in sheet[2]]))
-    assert row["generator"] == f"v11|{servers['v11'].api.status().data.version}"
+    assert row["generator"] == f"v2|{servers['v2'].api.status().data.version}"
     assert row["cv_path"].endswith(f"{STEM}.pdf")
 
     # Filed, so acknowledged: neither server keeps anything of it.
-    assert not any(servers["v11"].work.iterdir()) and not any(servers["v05"].work.iterdir())
+    assert not any(servers["v2"].work.iterdir()) and not any(servers["other"].work.iterdir())
 
 
 @needs_latex
 def test_a_folder_dropped_back_renders_with_no_model_call(run, servers, tmp_path):
     delivered = run(JD_TEXT)
-    before = {name: model_calls(s.models) for name, s in servers.items()}
+    before = {name: model_calls(s) for name, s in servers.items()}
     dropped = run.workspace.incoming / delivered.name
     shutil.move(str(delivered), str(dropped))
     (dropped / f"{STEM}.pdf").unlink()          # so the default's must come back
@@ -211,8 +213,8 @@ def test_a_folder_dropped_back_renders_with_no_model_call(run, servers, tmp_path
     again = run.drain()
 
     assert again.parent.parent == run.workspace.cv, (again / "log.log").read_text()
-    assert {name: model_calls(s.models) for name, s in servers.items()} == before
-    assert sorted(p.name for p in again.glob("*.pdf")) == [f"{STEM}.pdf", f"{STEM}_v05.pdf"]
+    assert {name: model_calls(s) for name, s in servers.items()} == before
+    assert sorted(p.name for p in again.glob("*.pdf")) == [f"{STEM}.pdf", f"{STEM}_other.pdf"]
     assert (again / f"{STEM}.pdf").read_bytes().startswith(b"%PDF")
     sheet = openpyxl.load_workbook(run.workspace.root / "applications.xlsx").active
     assert sheet.cell(row=3, column=1).value is None, "a re-run is not a new application"
@@ -222,24 +224,24 @@ def test_a_folder_dropped_back_renders_with_no_model_call(run, servers, tmp_path
 def test_a_posting_the_server_already_wrote_is_replayed_not_paid_for_twice(servers, tmp_path):
     """The client died after the server had finished: the next run of the same
     posting gets the CV that is already there."""
-    v11 = servers["v11"]
+    v2 = servers["v2"]
     job = {"job_description.txt": JD_TEXT.encode()}
-    session = session_id(job["job_description.txt"], v11.server.pipeline)
-    v11.api.create_cv(v11.server.pipeline, v11.server.pack(), job, {}, session)
-    *_, (_, last, _) = v11.api.events(session)  # followed, never acknowledged
+    session = session_id(job["job_description.txt"], v2.server.pipeline)
+    v2.api.create_cv(v2.server.pipeline, v2.server.pack(), job, {}, session)
+    *_, (_, last, _) = v2.api.events(session)  # followed, never acknowledged
     assert last == "done"
-    paid = model_calls(v11.models)
+    paid = model_calls(v2)
 
     said, stored = [], []
-    write_cv(v11.api, v11.server, job, say=said.append, store=stored.append)
+    write_cv(v2.api, v2.server, job, say=said.append, store=stored.append)
 
     assert any("replaying it" in line for line in said)
-    assert model_calls(v11.models) == paid
+    assert model_calls(v2) == paid
     assert [i.name for i in stored if i.type == "cv"] == ["cv.pdf"]
 
 
 def test_a_server_error_reaches_the_client_as_a_typed_failure(run, servers, capsys):
-    servers["v11"].models["analysis"].replies = ["not an analysis"]
+    servers["v2"].shared["analysis"].replies = ["not an analysis"]
 
     failed = run(JD_TEXT)
 

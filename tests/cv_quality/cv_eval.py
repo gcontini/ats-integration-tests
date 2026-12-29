@@ -1,6 +1,6 @@
 """CV quality evaluation: the exact half of the /cv-eval skill.
 
-    uv run python tests/cv_quality/cv_eval.py generate quick|thorough [--temperature T]
+    uv run python tests/cv_quality/cv_eval.py generate quick|thorough
     uv run python tests/cv_quality/cv_eval.py score tests/cv_quality/runs/<run>
 
 ``generate`` starts the server in the ats-strike submodule, uncommitted changes
@@ -61,6 +61,8 @@ CANDIDATE_FILES = ("candidate_profile.json", "candidate_data.json")
 
 #: Files 01-10 in jds/ are the quick set.
 QUICK = 10
+#: The server pipeline that writes the CVs.
+PIPELINE = "v2"
 #: CV jobs in flight at once. The server has 10 job slots.
 PARALLEL = 4
 #: The CVs that failed are written again once, at most this share of the set.
@@ -210,11 +212,8 @@ def local_server(log: Path):
             server.wait()
 
 
-def generate(set_name: str, temperature: float | None, candidate: Path, pipeline: str) -> Path:
+def generate(set_name: str, candidate: Path) -> Path:
     """One CV per job description of the set, written into a new run folder.
-
-    A temperature goes to the cv and duties steps as their extra_body, which
-    replaces every other setting models.toml gives those steps.
 
     The client is handed a server folder holding only the candidate's two
     files and the cache/ earlier runs left: no prompt, template or image, so
@@ -232,19 +231,15 @@ def generate(set_name: str, temperature: float | None, candidate: Path, pipeline
         url = f"{root}/v3"
         for name in CANDIDATE_FILES:
             shutil.copy(candidate / name, Path(folder) / name)
-        server = Server(
-            name="eval", folder=Path(folder), url=url, pipeline=pipeline, default=True,
-            settings={} if temperature is None else {"extra_body": {
-                role: {"temperature": temperature} for role in ("cv", "duties")}})
+        server = Server(name="eval", folder=Path(folder), url=url, pipeline=PIPELINE, default=True, settings={})
         health = httpx.get(root + "/healthz", timeout=60).json()["data"]
         (run / "run.json").write_text(json.dumps({
-            "version": f"{health['version']}-{pipeline}", "models": health["models"], "server": url,
+            "version": f"{health['version']}-{PIPELINE}", "models": health["models"], "server": url,
             "date": f"{now:%Y-%m-%d}", "set": set_name,
-            "temperature": temperature,
             "candidate": str(candidate),
             "jds": [jd.stem for jd in jds],
         }, indent=2), encoding="utf-8")
-        print(f"ats-strike {health['version']} {pipeline} at {url}, {len(jds)} CVs into {run}", flush=True)
+        print(f"ats-strike {health['version']} {PIPELINE} at {url}, {len(jds)} CVs into {run}", flush=True)
         api = HttpApi(url)
 
         def one(jd: Path) -> bool:
@@ -271,7 +266,7 @@ def generate(set_name: str, temperature: float | None, candidate: Path, pipeline
                 json.dumps(document, indent=2, ensure_ascii=False), encoding="utf-8")
             (run / f"{jd.stem}.pdf").write_bytes(kept["cv"])
             (run / f"{jd.stem}.units.txt").write_text(units_text(document), encoding="utf-8")
-            say(f"done (request {session_id(job['job_description.txt'], pipeline)})")
+            say(f"done (request {session_id(job['job_description.txt'], PIPELINE)})")
             return True
 
         # The first CV alone: v2 builds the profile store into the server
@@ -320,7 +315,8 @@ def score(run: Path) -> None:
     print(f"{f'average, {len(rows)} of {len(meta['jds'])} CVs':52} "
           + " ".join(f"{v:7.1f}" for v in averages))
     print(f"judged by {', '.join(sorted(judges))}, embedded with {EMBEDDING_MODEL}")
-    temperature = "default" if meta["temperature"] is None else meta["temperature"]
+    # Only runs of pipeline v1 could set a temperature: their run.json holds it.
+    temperature = "default" if meta.get("temperature") is None else meta["temperature"]
     append_result(RESULTS, [meta["version"], meta["date"], meta["set"], temperature,
                             "+".join(sorted(judges)), *averages])
     print(f"appended to {RESULTS}")
@@ -331,19 +327,14 @@ def main() -> None:
     steps = parser.add_subparsers(dest="step", required=True)
     gen = steps.add_parser("generate", help="Write the CVs of a set into a new run folder.")
     gen.add_argument("set", choices=("one", "quick", "thorough"))
-    gen.add_argument("--temperature", type=float,
-                     help="The cv and duties steps' temperature, as their whole extra_body. "
-                          "Default: the server's settings.")
     gen.add_argument("--candidate", type=Path, default=CANDIDATE,
                      help="Folder with candidate_profile.json and candidate_data.json. "
                           "Default: ats-strike/examples/candidate.")
-    gen.add_argument("--pipeline", choices=("v1", "v2"), default="v1",
-                     help="The server pipeline that writes the CVs. Default: v1.")
     sc = steps.add_parser("score", help="Score a judged run and append its averages.")
     sc.add_argument("run", type=Path)
     args = parser.parse_args()
     if args.step == "generate":
-        generate(args.set, args.temperature, args.candidate.resolve(), args.pipeline)
+        generate(args.set, args.candidate.resolve())
     else:
         score(args.run)
 
