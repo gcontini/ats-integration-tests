@@ -39,8 +39,9 @@ from cv_client.stages.terminal import Console               # noqa: E402
 from cv_client.stages.watcher import entries                # noqa: E402
 from cv_client.tracking import build_tracker                # noqa: E402
 from cv_client.workspace import Artifacts, Workspace        # noqa: E402
-from pipeline_v1 import Pipeline                            # noqa: E402
+from pipeline_v1 import PipelineV1                          # noqa: E402
 from pipeline_v1.bundle import default_bundle               # noqa: E402
+from shared import SharedService                            # noqa: E402
 from cv_server.api.app import create_app                    # noqa: E402
 from cv_server.api.deps import AppState                     # noqa: E402
 from cv_server.api.settings import Settings                 # noqa: E402
@@ -82,16 +83,16 @@ class Running:
         self.work.mkdir(parents=True)
         settings = Settings(work_root=self.work)
         state = AppState(settings=settings,
-                         pipelines={"v1": Pipeline(llm=self.models, bundle=default_bundle())},
+                         pipelines={"v1": PipelineV1(llm=self.models, bundle=default_bundle())},
+                         shared=SharedService(llm=self.models),
                          job_slots=BoundedSemaphore(settings.max_concurrent_jobs))
-        # The url names the pipeline, as a cv.toml section's does.
-        url = f"http://{name}.invalid/v1"
+        url = f"http://{name}.invalid/v3"
         self.http = TestClient(create_app(state=state), base_url=url)
         folder = root / "data" / name
         folder.mkdir(parents=True)
         for filename in CANDIDATE_FILES:
             shutil.copy(EXAMPLE / filename, folder / filename)
-        self.server = Server(name=name, folder=folder, url=url, default=default)
+        self.server = Server(name=name, folder=folder, url=url, pipeline="v1", default=default)
         # TestClient runs the real app in-process and is an httpx.Client, so the
         # client's own request code is what makes the calls.
         self.api = HttpApi(url, client=self.http)
@@ -196,7 +197,7 @@ def test_one_posting_one_analysis_two_pdfs_in_one_folder(run, servers):
     assert row["cv_path"].endswith(f"{STEM}.pdf")
 
     # Filed, so acknowledged: neither server keeps anything of it.
-    assert not any((servers["v11"].work / "v1").iterdir()) and not any((servers["v05"].work / "v1").iterdir())
+    assert not any(servers["v11"].work.iterdir()) and not any(servers["v05"].work.iterdir())
 
 
 @needs_latex
@@ -223,8 +224,9 @@ def test_a_posting_the_server_already_wrote_is_replayed_not_paid_for_twice(serve
     posting gets the CV that is already there."""
     v11 = servers["v11"]
     job = {"job_description.txt": JD_TEXT.encode()}
-    v11.api.create_cv(v11.server.pack(), job, {}, session_id(job["job_description.txt"]))
-    *_, (_, last, _) = v11.api.events(session_id(job["job_description.txt"]))  # followed, never acknowledged
+    session = session_id(job["job_description.txt"], v11.server.pipeline)
+    v11.api.create_cv(v11.server.pipeline, v11.server.pack(), job, {}, session)
+    *_, (_, last, _) = v11.api.events(session)  # followed, never acknowledged
     assert last == "done"
     paid = model_calls(v11.models)
 

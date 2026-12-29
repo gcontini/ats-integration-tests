@@ -229,11 +229,11 @@ def generate(set_name: str, temperature: float | None, candidate: Path, pipeline
     folder = SERVER / candidate.name
     folder.mkdir(parents=True, exist_ok=True)
     with local_server(run / "server.log") as root:
-        url = f"{root}/{pipeline}"
+        url = f"{root}/v3"
         for name in CANDIDATE_FILES:
             shutil.copy(candidate / name, Path(folder) / name)
         server = Server(
-            name="eval", folder=Path(folder), url=url, default=True,
+            name="eval", folder=Path(folder), url=url, pipeline=pipeline, default=True,
             settings={} if temperature is None else {"extra_body": {
                 role: {"temperature": temperature} for role in ("cv", "duties")}})
         health = httpx.get(root + "/healthz", timeout=60).json()["data"]
@@ -244,7 +244,7 @@ def generate(set_name: str, temperature: float | None, candidate: Path, pipeline
             "candidate": str(candidate),
             "jds": [jd.stem for jd in jds],
         }, indent=2), encoding="utf-8")
-        print(f"ats-strike {health['version']} at {url}, {len(jds)} CVs into {run}", flush=True)
+        print(f"ats-strike {health['version']} {pipeline} at {url}, {len(jds)} CVs into {run}", flush=True)
         api = HttpApi(url)
 
         def one(jd: Path) -> bool:
@@ -271,7 +271,7 @@ def generate(set_name: str, temperature: float | None, candidate: Path, pipeline
                 json.dumps(document, indent=2, ensure_ascii=False), encoding="utf-8")
             (run / f"{jd.stem}.pdf").write_bytes(kept["cv"])
             (run / f"{jd.stem}.units.txt").write_text(units_text(document), encoding="utf-8")
-            say(f"done (request {session_id(job['job_description.txt'])})")
+            say(f"done (request {session_id(job['job_description.txt'], pipeline)})")
             return True
 
         # The first CV alone: v2 builds the profile store into the server
